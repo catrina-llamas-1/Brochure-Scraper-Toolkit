@@ -49,6 +49,14 @@ worked:
 3. **rendered page**: only for entries with `renderWaitMs`. The listing is
    opened in a hidden frame so the site's JavaScript runs, then steps 1–2 are
    repeated on the result.
+4. **brochure button**: if the rendered page has no link but has an element
+   labelled "Brochure" or "Flyer" (CBRE uses a plain `<div>Download Brochure</div>`),
+   the script clicks it and records the address it tries to open, download or
+   fetch. Nothing actually opens. If the click shows an email form instead, the
+   console says the brochure is behind a form.
+
+On a single listing page with no listings to visit, step 4 runs on the page
+itself.
 
 `downloadAllPdfs()` skips any link that turns out to be a web page rather than a
 file.

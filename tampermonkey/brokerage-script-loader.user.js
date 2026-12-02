@@ -62,7 +62,8 @@
   //      escaped URLs inside <script> tags)
   //   3. if `renderWaitMs` is set: load the listing in a hidden same-origin
   //      iframe so the site's JavaScript runs, then scan the rendered page.
-  //      Needed for sites (e.g. CBRE) whose brochure links are added by JS.
+  //      If it has a brochure *button* rather than a link (CBRE's is a <div>),
+  //      click it and capture the address it opens, navigates to or fetches.
   async function pdfExtractor(
     { tag, listingLinkPattern, pdfLinkPattern, delayMs = 800, renderWaitMs = 0 },
     report = () => {}
@@ -110,7 +111,121 @@
 
       const titleOf = (doc) => (doc.querySelector("h1")?.textContent || "").trim();
 
-      // 3. Render in a hidden iframe and poll until documents appear.
+      // Brochure buttons that aren't links, e.g. CBRE's
+      // <div class="sc-…">Download Brochure</div>: the PDF address only exists
+      // inside the site's click handler. Returns the innermost elements whose
+      // own text names a brochure.
+      const brochureTriggersIn = (doc) => {
+        const out = [];
+        doc.body?.querySelectorAll("div,span,button,a,p,li,[role=button]").forEach((el) => {
+          const text = (el.textContent || "").trim();
+          if (!text || text.length > 60 || !/brochure|flyer/i.test(text)) return;
+          if (el.tagName === "A" && el.getAttribute("href") && !/^(#|javascript:)/i.test(el.getAttribute("href"))) return;
+          // keep only the deepest match (skip wrappers whose child also matches)
+          if ([...el.children].some((c) => /brochure|flyer/i.test(c.textContent || ""))) return;
+          out.push(el);
+        });
+        return out.slice(0, 3);
+      };
+
+      // Click brochure buttons inside `win` and record every address the click
+      // tries to reach: window.open, navigations/downloads, dynamically clicked
+      // <a> elements, and fetch/XHR responses that are PDFs (or JSON holding PDF
+      // URLs). Navigations are cancelled so nothing actually opens.
+      const clickAndCapture = async (win, triggers, baseUrl, waitMs = 5000) => {
+        const captured = new Set();
+        const record = (u) => {
+          const full = u && absUrl(String(u), baseUrl);
+          if (!full || /^(about|blob|data|javascript):/i.test(full) || full === baseUrl) return;
+          captured.add(full);
+        };
+        const restore = [];
+        const patch = (obj, key, value) => {
+          if (!obj) return;
+          const orig = obj[key];
+          obj[key] = value(orig);
+          restore.push(() => (obj[key] = orig));
+        };
+        const inspectResponse = async (url, contentType, readText) => {
+          if (/pdf|octet-stream/i.test(contentType) || pdfLinkPattern.test(url)) return record(url);
+          if (/json|text\/plain/i.test(contentType)) {
+            try {
+              pdfUrlsInText(await readText(), url).forEach(record);
+            } catch {}
+          }
+        };
+
+        patch(win, "open", () => (u) => {
+          record(u);
+          const loc = { assign: record, replace: record };
+          Object.defineProperty(loc, "href", { set: record, get: () => "" });
+          const fake = { close() {}, focus() {}, blur() {}, document: { write() {}, close() {} } };
+          Object.defineProperty(fake, "location", { get: () => loc, set: record });
+          return fake;
+        });
+        patch(win.HTMLAnchorElement?.prototype, "click", (orig) =>
+          function () {
+            const href = this.getAttribute("href");
+            if (href && !href.startsWith("#")) return record(this.href);
+            return orig.call(this);
+          }
+        );
+        patch(win, "fetch", (orig) => async (...args) => {
+          const res = await orig.apply(win, args);
+          try {
+            const c = res.clone();
+            inspectResponse(res.url || String(args[0]?.url || args[0]), res.headers.get("content-type") || "", () => c.text());
+          } catch {}
+          return res;
+        });
+        const xhrProto = win.XMLHttpRequest?.prototype;
+        patch(xhrProto, "open", (orig) =>
+          function (method, url, ...rest) {
+            this.addEventListener("load", () => {
+              let text = null;
+              try {
+                text = this.responseType === "" || this.responseType === "text" ? this.responseText : null;
+              } catch {}
+              inspectResponse(this.responseURL || String(url), this.getResponseHeader("content-type") || "", async () => text || "");
+            });
+            return orig.call(this, method, url, ...rest);
+          }
+        );
+        const onClick = (e) => {
+          const a = e.target?.closest?.("a[href]");
+          if (a && !a.getAttribute("href").startsWith("#")) {
+            record(a.href);
+            e.preventDefault();
+          }
+        };
+        win.document.addEventListener("click", onClick, true);
+        const onNavigate = (e) => {
+          if (e.destination?.url && e.destination.url !== win.location.href) {
+            record(e.destination.url);
+            if (e.cancelable) e.preventDefault();
+          }
+        };
+        win.navigation?.addEventListener("navigate", onNavigate);
+
+        try {
+          for (const el of triggers) {
+            el.click();
+            await sleep(300);
+          }
+          const until = Date.now() + waitMs;
+          while (Date.now() < until && !captured.size) await sleep(250);
+          if (captured.size) await sleep(750); // let any follow-up requests land
+        } finally {
+          restore.forEach((f) => f());
+          win.document.removeEventListener("click", onClick, true);
+          win.navigation?.removeEventListener("navigate", onNavigate);
+        }
+        const gated = !captured.size && !!win.document.querySelector("input[type=email]");
+        return { links: [...captured], gated };
+      };
+
+      // 3. Render in a hidden iframe, wait for links or a brochure button, and
+      //    click the button if there is no link.
       const scanRendered = (url) =>
         new Promise((resolve) => {
           const frame = document.createElement("iframe");
@@ -118,7 +233,10 @@
           frame.setAttribute("aria-hidden", "true");
           let timer = null;
           let poll = null;
+          let done = false;
           const finish = (out) => {
+            if (done) return;
+            done = true;
             clearTimeout(timer);
             clearInterval(poll);
             frame.remove();
@@ -136,15 +254,29 @@
               ...docLinksIn(doc, url),
               ...pdfUrlsInText(doc.documentElement.outerHTML, url),
             ]);
-            return { title: titleOf(doc), links: [...links] };
+            return { title: titleOf(doc), links: [...links], triggers: brochureTriggersIn(doc) };
           };
           frame.addEventListener("load", () => {
-            poll = setInterval(() => {
+            if (poll) return;
+            poll = setInterval(async () => {
               const r = scan();
-              if (r && (r.blocked || r.links.length)) finish(r);
+              if (!r) return;
+              if (r.blocked || r.links.length) return finish({ ...r, via: "rendered page" });
+              if (r.triggers.length) {
+                clearInterval(poll);
+                clearTimeout(timer);
+                log(`  clicking "${r.triggers[0].textContent.trim()}" and watching where it goes…`);
+                try {
+                  const c = await clickAndCapture(frame.contentWindow, r.triggers, url);
+                  finish({ title: r.title, links: c.links, gated: c.gated, via: "brochure button" });
+                } catch (err) {
+                  warn("  clicking the brochure button failed:", err);
+                  finish({ title: r.title, links: [] });
+                }
+              }
             }, 500);
           });
-          timer = setTimeout(() => finish(scan() || { title: "", links: [] }), renderWaitMs);
+          timer = setTimeout(() => finish({ ...(scan() || { title: "", links: [] }), timedOut: true }), renderWaitMs);
           frame.src = url;
           document.body.appendChild(frame);
         });
@@ -172,6 +304,15 @@
         [...new Set([...docLinksIn(document, location.href), ...pdfUrlsInText(document.documentElement.outerHTML, location.href)])],
         "current page"
       );
+
+      if (!results.length && !urls.length) {
+        const triggers = brochureTriggersIn(document);
+        if (triggers.length) {
+          log(`Clicking "${triggers[0].textContent.trim()}" on this page and watching where it goes…`);
+          const c = await clickAndCapture(window, triggers, location.href);
+          add(location.href, titleOf(document), c.links, "brochure button");
+        }
+      }
 
       let framingBlocked = false;
       for (let i = 0; i < urls.length; i++) {
@@ -206,7 +347,10 @@
             } else {
               title = r.title || title;
               links = r.links;
-              via = "rendered page";
+              via = r.via || "rendered page";
+              if (r.gated) warn("  the brochure button seems to open a form (email field found); the PDF may need the form filled in.");
+              else if (!links.length && r.timedOut) log("  no brochure link or brochure button appeared on the rendered page.");
+              else if (!links.length) log("  clicked the brochure button but didn't see it request a file.");
             }
           }
           if (links.length) log(`  ${links.length} document(s) found (${via})`);
