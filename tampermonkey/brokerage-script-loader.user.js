@@ -79,20 +79,42 @@
           return null;
         }
       };
-      const BROCHURE_WORDS = /brochure|flyer|marketing|offering memorandum|property package|download pdf|\bpdf\b/i;
+      // Short link labels that name a document. Deliberately narrow: words like
+      // "marketing" matched CBRE's site-wide "Emerald Creative" services link.
+      const BROCHURE_WORDS = /brochure|flyer|offering memorandum|download pdf|\bpdf\b/i;
+
+      // Every link on the page you started from. A link that is also on each
+      // listing page (menu, footer, language switcher) is site navigation, not
+      // that listing's brochure, so label-only matches against it are ignored.
+      const siteChrome = new Set();
+      document.querySelectorAll("a[href]").forEach((a) => {
+        const full = absUrl(a.getAttribute("href"));
+        if (full) siteChrome.add(full.split("#")[0]);
+      });
 
       // 1. Anchor links: anything matching the PDF pattern, plus links whose
-      //    visible text says "brochure"/"flyer"/etc. (some sites serve PDFs
-      //    from URLs without a .pdf extension).
-      const docLinksIn = (doc, baseUrl) => {
+      //    own short label says "brochure"/"flyer"/etc. (some sites serve PDFs
+      //    from URLs without a .pdf extension). Label-only matches are skipped
+      //    when they sit in the site's header/nav/footer, or (with
+      //    `ignoreChrome`) when the same link is on the page you started from.
+      //    `allowLabels: false` keeps only real .pdf links (used for a results
+      //    page, whose own brochure-ish links are never a listing's brochure).
+      const docLinksIn = (doc, baseUrl, ignoreChrome = false, allowLabels = true) => {
         const found = new Set();
         doc.querySelectorAll("a[href]").forEach((a) => {
           const raw = a.getAttribute("href") || "";
           if (!raw || raw.startsWith("#") || /^(javascript|mailto|tel):/i.test(raw)) return;
           const full = absUrl(raw, baseUrl);
           if (!full) return;
-          const label = `${a.textContent} ${a.getAttribute("aria-label") || ""} ${a.getAttribute("title") || ""}`;
-          if (pdfLinkPattern.test(full) || (BROCHURE_WORDS.test(label) && full !== baseUrl)) found.add(full);
+          if (pdfLinkPattern.test(full)) return found.add(full);
+          const label = `${a.textContent} ${a.getAttribute("aria-label") || ""} ${a.getAttribute("title") || ""}`
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!allowLabels || !label || label.length > 60 || !BROCHURE_WORDS.test(label)) return;
+          if (full.split("#")[0] === baseUrl.split("#")[0]) return;
+          if (a.closest("header, nav, footer, [role=navigation], [role=contentinfo], [role=banner]")) return;
+          if (ignoreChrome && siteChrome.has(full.split("#")[0])) return;
+          found.add(full);
         });
         return [...found];
       };
@@ -251,7 +273,7 @@
             }
             if (!doc || !doc.documentElement || doc.location.href === "about:blank") return null;
             const links = new Set([
-              ...docLinksIn(doc, url),
+              ...docLinksIn(doc, url, true),
               ...pdfUrlsInText(doc.documentElement.outerHTML, url),
             ]);
             return { title: titleOf(doc), links: [...links], triggers: brochureTriggersIn(doc) };
@@ -301,7 +323,7 @@
       add(
         location.href,
         titleOf(document),
-        [...new Set([...docLinksIn(document, location.href), ...pdfUrlsInText(document.documentElement.outerHTML, location.href)])],
+        [...new Set([...docLinksIn(document, location.href, false, !urls.length), ...pdfUrlsInText(document.documentElement.outerHTML, location.href)])],
         "current page"
       );
 
@@ -330,7 +352,7 @@
             const html = await resp.text();
             const doc = new DOMParser().parseFromString(html, "text/html");
             title = titleOf(doc);
-            links = docLinksIn(doc, url);
+            links = docLinksIn(doc, url, true);
             via = "page links";
             if (!links.length) {
               links = pdfUrlsInText(html, url);
