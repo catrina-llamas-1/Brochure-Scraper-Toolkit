@@ -456,8 +456,10 @@
         // /properties/office/details/CA-Plus-4507/rice-howard-place-tower-1-...
         listingLinkPattern: /\/properties\/[^/?#]+\/details\//i,
         pdfLinkPattern: PDF,
-        // CBRE's listing pages add their brochure links with JavaScript, so the
-        // server HTML has none. Render each listing to find them.
+        // CBRE's server HTML has no brochure links, and the brochure control is
+        // a <div>Download Brochure</div> with a click handler. Setting
+        // renderWaitMs renders each listing in a hidden frame, then clicks that
+        // button and captures the PDF address it opens or fetches.
         renderWaitMs: 12000,
       }),
     },
