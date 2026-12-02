@@ -33,8 +33,9 @@ console context, the same as pasting it into DevTools.
 | Brokerage | Status |
 |---|---|
 | Cushman & Wakefield | Verified (same patterns as `console-scraper/extract_pdfs.js`) |
-| CBRE | Listing pattern confirmed (`/properties/<type>/details/...`). Brochure links are added by JavaScript, so each listing is loaded in a hidden frame for up to 12 seconds (`renderWaitMs`). Not yet confirmed to find PDFs on the live site |
+| CBRE | Listing pattern confirmed (`/properties/<type>/details/...`). Each listing is loaded in a hidden frame for up to 12 seconds (`renderWaitMs`), and its `Download Brochure` button is clicked. A live run found PDFs for 18 of 24 listings |
 | Colliers, JLL, Avison Young | **Unverified** best-guess URL patterns. Check them in DevTools and adjust `listingLinkPattern` if they find 0 listings |
+| Generic | Collects PDF links on the current page only, without following listing links |
 
 ## How each listing is searched
 
@@ -79,11 +80,10 @@ without a PDF and the reason. The full per-listing report is in
 | `… (same PDF as #N)` | This listing has a PDF, but it's the same file as listing #N |
 
 The results table has one row per listing and PDF, so listings that share a
-brochure both appear. `downloadAllPdfs()` downloads each file only once.
+brochure both appear.
 
-`downloadAllPdfs()` skips any link that turns out to be a web page rather than a
-file.
-| Generic | Collects PDF links on the current page only, without following listing links |
+`downloadAllPdfs()` downloads each file only once and skips any link that turns
+out to be a web page rather than a file.
 
 ## Add a brokerage
 
