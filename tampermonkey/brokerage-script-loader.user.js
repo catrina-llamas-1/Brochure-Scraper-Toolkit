@@ -55,7 +55,18 @@
 
   // Self-contained (no outside references) so its source can be copied and
   // pasted into a console on its own.
-  async function pdfExtractor({ tag, listingLinkPattern, pdfLinkPattern, delayMs = 800 }, report = () => {}) {
+  //
+  // For each listing page it tries, in order, until it finds documents:
+  //   1. <a href> links in the HTML the server returns
+  //   2. PDF URLs anywhere in that HTML's text (embedded JSON, data attributes,
+  //      escaped URLs inside <script> tags)
+  //   3. if `renderWaitMs` is set: load the listing in a hidden same-origin
+  //      iframe so the site's JavaScript runs, then scan the rendered page.
+  //      Needed for sites (e.g. CBRE) whose brochure links are added by JS.
+  async function pdfExtractor(
+    { tag, listingLinkPattern, pdfLinkPattern, delayMs = 800, renderWaitMs = 0 },
+    report = () => {}
+  ) {
     {
       const log = (...a) => console.log(`[${tag}]`, ...a);
       const warn = (...a) => console.warn(`[${tag}]`, ...a);
@@ -67,15 +78,76 @@
           return null;
         }
       };
-      const pdfLinksIn = (doc, baseUrl) => {
-        const pdfs = new Set();
+      const BROCHURE_WORDS = /brochure|flyer|marketing|offering memorandum|property package|download pdf|\bpdf\b/i;
+
+      // 1. Anchor links: anything matching the PDF pattern, plus links whose
+      //    visible text says "brochure"/"flyer"/etc. (some sites serve PDFs
+      //    from URLs without a .pdf extension).
+      const docLinksIn = (doc, baseUrl) => {
+        const found = new Set();
         doc.querySelectorAll("a[href]").forEach((a) => {
-          const full = absUrl(a.getAttribute("href"), baseUrl);
-          if (full && pdfLinkPattern.test(full)) pdfs.add(full);
+          const raw = a.getAttribute("href") || "";
+          if (!raw || raw.startsWith("#") || /^(javascript|mailto|tel):/i.test(raw)) return;
+          const full = absUrl(raw, baseUrl);
+          if (!full) return;
+          const label = `${a.textContent} ${a.getAttribute("aria-label") || ""} ${a.getAttribute("title") || ""}`;
+          if (pdfLinkPattern.test(full) || (BROCHURE_WORDS.test(label) && full !== baseUrl)) found.add(full);
         });
-        return [...pdfs];
+        return [...found];
       };
+
+      // 2. Raw-text scan for PDF URLs (un-escaping JSON-style "\/" and "\u002F").
+      const pdfUrlsInText = (text, baseUrl) => {
+        const clean = text.replace(/\\u002[fF]/g, "/").replace(/\\\//g, "/").replace(/&amp;/g, "&");
+        const re = /(?:https?:\/\/|\/)[^\s"'<>\\(){}|^`]*?\.pdf(?:\?[^\s"'<>\\(){}|^`]*)?(?=[\s"'<>\\(){}|^`]|$)/gi;
+        const found = new Set();
+        for (const m of clean.match(re) || []) {
+          const full = absUrl(m, baseUrl);
+          if (full) found.add(full);
+        }
+        return [...found];
+      };
+
       const titleOf = (doc) => (doc.querySelector("h1")?.textContent || "").trim();
+
+      // 3. Render in a hidden iframe and poll until documents appear.
+      const scanRendered = (url) =>
+        new Promise((resolve) => {
+          const frame = document.createElement("iframe");
+          frame.style.cssText = "position:fixed;left:-10000px;top:0;width:1280px;height:900px;visibility:hidden;";
+          frame.setAttribute("aria-hidden", "true");
+          let timer = null;
+          let poll = null;
+          const finish = (out) => {
+            clearTimeout(timer);
+            clearInterval(poll);
+            frame.remove();
+            resolve(out);
+          };
+          const scan = () => {
+            let doc;
+            try {
+              doc = frame.contentDocument;
+            } catch {
+              return { blocked: true };
+            }
+            if (!doc || !doc.documentElement || doc.location.href === "about:blank") return null;
+            const links = new Set([
+              ...docLinksIn(doc, url),
+              ...pdfUrlsInText(doc.documentElement.outerHTML, url),
+            ]);
+            return { title: titleOf(doc), links: [...links] };
+          };
+          frame.addEventListener("load", () => {
+            poll = setInterval(() => {
+              const r = scan();
+              if (r && (r.blocked || r.links.length)) finish(r);
+            }, 500);
+          });
+          timer = setTimeout(() => finish(scan() || { title: "", links: [] }), renderWaitMs);
+          frame.src = url;
+          document.body.appendChild(frame);
+        });
 
       log("Scanning current page for listing links...");
       const listingUrls = new Set();
@@ -89,29 +161,59 @@
       const urls = [...listingUrls];
       log(`Found ${urls.length} listing link(s) on this page.`);
 
-      const results = pdfLinksIn(document, location.href).map((pdfUrl) => ({
-        listingUrl: location.href,
-        listingTitle: titleOf(document),
-        pdfUrl,
-      }));
+      const results = [];
+      const add = (listingUrl, listingTitle, links, foundVia) =>
+        links.forEach((pdfUrl) => results.push({ listingUrl, listingTitle, pdfUrl, foundVia }));
 
+      // The current page itself (works on a single listing page too).
+      add(
+        location.href,
+        titleOf(document),
+        [...new Set([...docLinksIn(document, location.href), ...pdfUrlsInText(document.documentElement.outerHTML, location.href)])],
+        "current page"
+      );
+
+      let framingBlocked = false;
       for (let i = 0; i < urls.length; i++) {
         const url = urls[i];
-        report(`Fetching listing ${i + 1}/${urls.length}…`);
+        report(`Checking listing ${i + 1}/${urls.length}…`);
         log(`(${i + 1}/${urls.length}) Fetching ${url}`);
         try {
+          let title = "";
+          let links = [];
+          let via = "";
           const resp = await fetch(url, { credentials: "include" });
           if (!resp.ok) {
-            warn(`${url} -> HTTP ${resp.status}, skipping`);
+            warn(`${url} -> HTTP ${resp.status}`);
           } else {
-            const doc = new DOMParser().parseFromString(await resp.text(), "text/html");
-            const title = titleOf(doc);
-            const pdfs = pdfLinksIn(doc, url);
-            if (!pdfs.length) log(`  no PDFs found on ${url}`);
-            pdfs.forEach((pdfUrl) => results.push({ listingUrl: url, listingTitle: title, pdfUrl }));
+            const html = await resp.text();
+            const doc = new DOMParser().parseFromString(html, "text/html");
+            title = titleOf(doc);
+            links = docLinksIn(doc, url);
+            via = "page links";
+            if (!links.length) {
+              links = pdfUrlsInText(html, url);
+              via = "page source";
+            }
           }
+          if (!links.length && renderWaitMs && !framingBlocked) {
+            report(`Rendering listing ${i + 1}/${urls.length} (waiting for its JavaScript)…`);
+            log(`  nothing in the server HTML, rendering in a hidden frame (up to ${renderWaitMs / 1000}s)…`);
+            const r = await scanRendered(url);
+            if (r.blocked) {
+              framingBlocked = true;
+              warn("  this site won't let its pages load in a frame; skipping rendering for the remaining listings.");
+            } else {
+              title = r.title || title;
+              links = r.links;
+              via = "rendered page";
+            }
+          }
+          if (links.length) log(`  ${links.length} document(s) found (${via})`);
+          else log(`  no PDFs found on ${url}`);
+          add(url, title, links, via);
         } catch (err) {
-          warn(`failed to fetch ${url}:`, err);
+          warn(`failed to process ${url}:`, err);
         }
         if (i < urls.length - 1) await sleep(delayMs);
       }
@@ -120,6 +222,12 @@
       const deduped = results.filter((r) => !seen.has(r.pdfUrl) && seen.add(r.pdfUrl));
       log(`Done. ${deduped.length} unique PDF(s) found across ${urls.length} listing page(s).`);
       console.table(deduped);
+      if (!deduped.length && urls.length) {
+        warn(
+          "No documents found. Open one listing, click its brochure button with DevTools → Network open, " +
+            "and note the request URL; that tells us where this site keeps its PDFs."
+        );
+      }
 
       const saveBlob = (blob, filename) => {
         const a = document.createElement("a");
@@ -137,7 +245,7 @@
         saveBlob(new Blob([JSON.stringify(deduped, null, 2)], { type: "application/json" }), filename);
       window.downloadCsv = (filename = `${prefix}_pdf_links.csv`) => {
         const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-        const cols = ["listingUrl", "listingTitle", "pdfUrl"];
+        const cols = ["listingUrl", "listingTitle", "pdfUrl", "foundVia"];
         const csv = [cols.join(","), ...deduped.map((r) => cols.map((k) => cell(r[k])).join(","))].join("\n");
         saveBlob(new Blob([csv], { type: "text/csv" }), filename);
       };
@@ -150,7 +258,13 @@
             if (!resp.ok) {
               warn(`(${i + 1}/${deduped.length}) HTTP ${resp.status} for ${pdfUrl}, skipping`);
             } else {
-              const urlName = decodeURIComponent(pdfUrl.split("/").pop().split("?")[0]) || "document.pdf";
+              const type = resp.headers.get("content-type") || "";
+              if (/text\/html/i.test(type)) {
+                warn(`(${i + 1}/${deduped.length}) ${pdfUrl} is a web page, not a file, skipping`);
+                continue;
+              }
+              let urlName = decodeURIComponent(pdfUrl.split("/").pop().split("?")[0]) || "document";
+              if (/pdf/i.test(type) && !/\.pdf$/i.test(urlName)) urlName += ".pdf";
               const filename = listingTitle
                 ? `${listingTitle.replace(/[\\/:*?"<>|]+/g, "_")}__${urlName}`
                 : urlName;
@@ -194,8 +308,13 @@
       verified: false,
       run: makePdfExtractor({
         tag: "cbre-pdf-extractor",
-        listingLinkPattern: /\/properties\/(?!search)[^?#]+/i,
+        // Confirmed from a live run: listings look like
+        // /properties/office/details/CA-Plus-4507/rice-howard-place-tower-1-...
+        listingLinkPattern: /\/properties\/[^/?#]+\/details\//i,
         pdfLinkPattern: PDF,
+        // CBRE's listing pages add their brochure links with JavaScript, so the
+        // server HTML has none. Render each listing to find them.
+        renderWaitMs: 12000,
       }),
     },
     {
@@ -349,6 +468,7 @@
   listingLinkPattern: ${c.listingLinkPattern ? c.listingLinkPattern.toString() : "null"},
   pdfLinkPattern: ${c.pdfLinkPattern.toString()},
   delayMs: ${c.delayMs ?? 800},
+  renderWaitMs: ${c.renderWaitMs ?? 0},
 });`;
   }
 
