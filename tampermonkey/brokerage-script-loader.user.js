@@ -65,7 +65,7 @@
   //      If it has a brochure *button* rather than a link (CBRE's is a <div>),
   //      click it and capture the address it opens, navigates to or fetches.
   async function pdfExtractor(
-    { tag, listingLinkPattern, pdfLinkPattern, delayMs = 800, renderWaitMs = 0 },
+    { tag, listingLinkPattern, pdfLinkPattern, delayMs = 800, renderWaitMs = 0, clickWaitMs = 5000 },
     report = () => {}
   ) {
     {
@@ -248,7 +248,7 @@
 
       // 3. Render in a hidden iframe, wait for links or a brochure button, and
       //    click the button if there is no link.
-      const scanRendered = (url) =>
+      const scanRendered = (url, waitMs = renderWaitMs, clickWait = clickWaitMs) =>
         new Promise((resolve) => {
           const frame = document.createElement("iframe");
           frame.style.cssText = "position:fixed;left:-10000px;top:0;width:1280px;height:900px;visibility:hidden;";
@@ -289,8 +289,8 @@
                 clearTimeout(timer);
                 log(`  clicking "${r.triggers[0].textContent.trim()}" and watching where it goes…`);
                 try {
-                  const c = await clickAndCapture(frame.contentWindow, r.triggers, url);
-                  finish({ title: r.title, links: c.links, gated: c.gated, via: "brochure button" });
+                  const c = await clickAndCapture(frame.contentWindow, r.triggers, url, clickWait);
+                  finish({ title: r.title, links: c.links, gated: c.gated, clicked: true, via: "brochure button" });
                 } catch (err) {
                   warn("  clicking the brochure button failed:", err);
                   finish({ title: r.title, links: [] });
@@ -298,7 +298,7 @@
               }
             }, 500);
           });
-          timer = setTimeout(() => finish({ ...(scan() || { title: "", links: [] }), timedOut: true }), renderWaitMs);
+          timer = setTimeout(() => finish({ ...(scan() || { title: "", links: [] }), timedOut: true }), waitMs);
           frame.src = url;
           document.body.appendChild(frame);
         });
@@ -336,58 +336,131 @@
         }
       }
 
+      // Checks one listing and returns what happened, so every listing ends up
+      // in the report with a reason, not just the ones that produced a PDF.
       let framingBlocked = false;
+      const processListing = async (url, waitMs = renderWaitMs, clickWait = clickWaitMs) => {
+        let title = "";
+        let links = [];
+        let via = "";
+        let outcome = "";
+        const resp = await fetch(url, { credentials: "include" });
+        if (!resp.ok) {
+          warn(`${url} -> HTTP ${resp.status}`);
+          outcome = `listing page returned HTTP ${resp.status}`;
+        } else {
+          const html = await resp.text();
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          title = titleOf(doc);
+          links = docLinksIn(doc, url, true);
+          via = "page links";
+          if (!links.length) {
+            links = pdfUrlsInText(html, url);
+            via = "page source";
+          }
+        }
+        if (!links.length && resp.ok && renderWaitMs && !framingBlocked) {
+          log(`  nothing in the server HTML, rendering in a hidden frame (up to ${waitMs / 1000}s)…`);
+          const r = await scanRendered(url, waitMs, clickWait);
+          if (r.blocked) {
+            framingBlocked = true;
+            warn("  this site won't let its pages load in a frame; skipping rendering for the remaining listings.");
+            outcome = "site blocked loading the listing in a frame";
+          } else {
+            title = r.title || title;
+            links = r.links;
+            via = r.via || "rendered page";
+            if (r.gated) outcome = "brochure button opened a form (email field) instead of a file";
+            else if (!links.length && r.clicked) outcome = "clicked the brochure button but saw no file or request within the wait";
+            else if (!links.length) outcome = `no brochure link or button appeared within ${waitMs / 1000}s`;
+          }
+        } else if (!links.length && resp.ok) {
+          outcome = "no brochure link in the page";
+        }
+        if (links.length) outcome = `found via ${via}`;
+        return { title, links, via, outcome };
+      };
+
+      const report_ = []; // one row per listing
       for (let i = 0; i < urls.length; i++) {
         const url = urls[i];
         report(`Checking listing ${i + 1}/${urls.length}…`);
         log(`(${i + 1}/${urls.length}) Fetching ${url}`);
+        let r;
         try {
-          let title = "";
-          let links = [];
-          let via = "";
-          const resp = await fetch(url, { credentials: "include" });
-          if (!resp.ok) {
-            warn(`${url} -> HTTP ${resp.status}`);
-          } else {
-            const html = await resp.text();
-            const doc = new DOMParser().parseFromString(html, "text/html");
-            title = titleOf(doc);
-            links = docLinksIn(doc, url, true);
-            via = "page links";
-            if (!links.length) {
-              links = pdfUrlsInText(html, url);
-              via = "page source";
-            }
-          }
-          if (!links.length && renderWaitMs && !framingBlocked) {
-            report(`Rendering listing ${i + 1}/${urls.length} (waiting for its JavaScript)…`);
-            log(`  nothing in the server HTML, rendering in a hidden frame (up to ${renderWaitMs / 1000}s)…`);
-            const r = await scanRendered(url);
-            if (r.blocked) {
-              framingBlocked = true;
-              warn("  this site won't let its pages load in a frame; skipping rendering for the remaining listings.");
-            } else {
-              title = r.title || title;
-              links = r.links;
-              via = r.via || "rendered page";
-              if (r.gated) warn("  the brochure button seems to open a form (email field found); the PDF may need the form filled in.");
-              else if (!links.length && r.timedOut) log("  no brochure link or brochure button appeared on the rendered page.");
-              else if (!links.length) log("  clicked the brochure button but didn't see it request a file.");
-            }
-          }
-          if (links.length) log(`  ${links.length} document(s) found (${via})`);
-          else log(`  no PDFs found on ${url}`);
-          add(url, title, links, via);
+          r = await processListing(url);
         } catch (err) {
           warn(`failed to process ${url}:`, err);
+          r = { title: "", links: [], via: "", outcome: `error: ${err.message || err}` };
         }
+        log(r.links.length ? `  ${r.links.length} document(s) found (${r.via})` : `  no PDFs: ${r.outcome}`);
+        add(url, r.title, r.links, r.via);
+        report_.push({ "#": i + 1, listingTitle: r.title, listingUrl: url, pdfs: r.links.length, outcome: r.outcome });
         if (i < urls.length - 1) await sleep(delayMs);
       }
 
+      // Results keep one row per listing+PDF, so two listings that share a
+      // brochure both stay in the list. Downloads are de-duplicated by URL.
       const seen = new Set();
-      const deduped = results.filter((r) => !seen.has(r.pdfUrl) && seen.add(r.pdfUrl));
-      log(`Done. ${deduped.length} unique PDF(s) found across ${urls.length} listing page(s).`);
+      const deduped = results.filter((r) => {
+        const key = `${r.listingUrl}|${r.pdfUrl}`;
+        return !seen.has(key) && seen.add(key);
+      });
+      const uniquePdfs = new Set(deduped.map((r) => r.pdfUrl));
+
+      // Flag listings whose PDF is the same file another listing already has.
+      const firstOwner = new Map();
+      deduped.forEach((r) => firstOwner.has(r.pdfUrl) || firstOwner.set(r.pdfUrl, r.listingUrl));
+      report_.forEach((row) => {
+        const mine = deduped.filter((r) => r.listingUrl === row.listingUrl);
+        const shared = mine.filter((r) => firstOwner.get(r.pdfUrl) !== row.listingUrl);
+        if (mine.length && shared.length === mine.length) {
+          const other = report_.find((x) => x.listingUrl === firstOwner.get(shared[0].pdfUrl));
+          row.outcome += ` (same PDF as #${other ? other["#"] : "?"})`;
+        }
+      });
+
+      const withPdf = report_.filter((r) => r.pdfs).length;
+      log(
+        `Done. ${withPdf}/${urls.length} listing(s) have a PDF; ${uniquePdfs.size} unique PDF file(s).`
+      );
       console.table(deduped);
+      const missing = report_.filter((r) => !r.pdfs);
+      if (missing.length) {
+        warn(`${missing.length} listing(s) without a PDF, and why:`);
+        console.table(missing);
+        log("Run retryMissing() to re-check just these with longer waits, or open them with openMissing().");
+      }
+
+      window.__listingReport = report_;
+      window.showReport = () => console.table(report_);
+      window.openMissing = () =>
+        report_.filter((r) => !r.pdfs).forEach((r) => window.open(r.listingUrl, "_blank"));
+      window.retryMissing = async ({ waitMs = Math.max(renderWaitMs, 12000) * 2, clickWait = 15000 } = {}) => {
+        const todo = report_.filter((r) => !r.pdfs);
+        log(`Retrying ${todo.length} listing(s) (render up to ${waitMs / 1000}s, wait ${clickWait / 1000}s after clicking)…`);
+        for (const row of todo) {
+          log(`(#${row["#"]}) ${row.listingUrl}`);
+          try {
+            const r = await processListing(row.listingUrl, waitMs, clickWait);
+            row.outcome = r.outcome;
+            row.pdfs = r.links.length;
+            row.listingTitle = r.title || row.listingTitle;
+            r.links.forEach((pdfUrl) => {
+              if (!deduped.some((d) => d.listingUrl === row.listingUrl && d.pdfUrl === pdfUrl))
+                deduped.push({ listingUrl: row.listingUrl, listingTitle: row.listingTitle, pdfUrl, foundVia: `${r.via} (retry)` });
+            });
+            log(r.links.length ? `  ${r.links.length} document(s) found on retry` : `  still none: ${r.outcome}`);
+          } catch (err) {
+            warn("  retry failed:", err);
+          }
+          await sleep(delayMs);
+        }
+        const left = report_.filter((r) => !r.pdfs);
+        log(`Retry done. ${report_.length - left.length}/${report_.length} listing(s) have a PDF.`);
+        if (left.length) console.table(left);
+      };
+
       if (!deduped.length && urls.length) {
         warn(
           "No documents found. Open one listing, click its brochure button with DevTools → Network open, " +
@@ -416,17 +489,19 @@
         saveBlob(new Blob([csv], { type: "text/csv" }), filename);
       };
       window.downloadAllPdfs = async () => {
-        log(`Downloading ${deduped.length} PDF(s)… allow multiple downloads if the browser asks.`);
-        for (let i = 0; i < deduped.length; i++) {
-          const { pdfUrl, listingTitle } = deduped[i];
+        const seenPdf = new Set();
+        const files = deduped.filter((r) => !seenPdf.has(r.pdfUrl) && seenPdf.add(r.pdfUrl));
+        log(`Downloading ${files.length} PDF(s)… allow multiple downloads if the browser asks.`);
+        for (let i = 0; i < files.length; i++) {
+          const { pdfUrl, listingTitle } = files[i];
           try {
             const resp = await fetch(pdfUrl, { credentials: "include" });
             if (!resp.ok) {
-              warn(`(${i + 1}/${deduped.length}) HTTP ${resp.status} for ${pdfUrl}, skipping`);
+              warn(`(${i + 1}/${files.length}) HTTP ${resp.status} for ${pdfUrl}, skipping`);
             } else {
               const type = resp.headers.get("content-type") || "";
               if (/text\/html/i.test(type)) {
-                warn(`(${i + 1}/${deduped.length}) ${pdfUrl} is a web page, not a file, skipping`);
+                warn(`(${i + 1}/${files.length}) ${pdfUrl} is a web page, not a file, skipping`);
                 continue;
               }
               let urlName = decodeURIComponent(pdfUrl.split("/").pop().split("?")[0]) || "document";
@@ -435,18 +510,19 @@
                 ? `${listingTitle.replace(/[\\/:*?"<>|]+/g, "_")}__${urlName}`
                 : urlName;
               saveBlob(await resp.blob(), filename);
-              log(`(${i + 1}/${deduped.length}) saved ${filename}`);
+              log(`(${i + 1}/${files.length}) saved ${filename}`);
             }
           } catch (err) {
-            warn(`(${i + 1}/${deduped.length}) failed to download ${pdfUrl}:`, err);
+            warn(`(${i + 1}/${files.length}) failed to download ${pdfUrl}:`, err);
           }
-          if (i < deduped.length - 1) await sleep(delayMs);
+          if (i < files.length - 1) await sleep(delayMs);
         }
         log("All downloads triggered.");
       };
 
       log("Results in window.__pdfResults. Run downloadCsv(), downloadJson(), or downloadAllPdfs() to save.");
-      return `${deduped.length} PDF(s) from ${urls.length} listing(s). Use downloadCsv() / downloadJson() / downloadAllPdfs() in the console.`;
+      const missNote = missing.length ? ` ${missing.length} without: run showReport() to see why.` : "";
+      return `${withPdf}/${urls.length} listing(s) have a PDF (${uniquePdfs.size} unique file(s)).${missNote} Save with downloadCsv() / downloadJson() / downloadAllPdfs().`;
     }
   }
 

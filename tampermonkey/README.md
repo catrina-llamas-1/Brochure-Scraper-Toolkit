@@ -58,6 +58,29 @@ worked:
 On a single listing page with no listings to visit, step 4 runs on the page
 itself.
 
+## When some listings have no PDF
+
+At the end of a run the console prints a second table of every listing
+without a PDF and the reason. The full per-listing report is in
+`window.__listingReport`. These console helpers work with it:
+
+| Command | What it does |
+|---|---|
+| `showReport()` | Shows every listing with its PDF count and outcome |
+| `retryMissing()` | Re-checks only the listings without a PDF, with longer waits (24s to render, 15s after clicking). Accepts `{ waitMs, clickWait }` |
+| `openMissing()` | Opens each listing without a PDF in a new tab so you can look yourself |
+
+| Outcome | Meaning |
+|---|---|
+| `no brochure link or button appeared within Ns` | The listing has no brochure, or the page loaded too slowly. Try `retryMissing()`, then check the listing |
+| `clicked the brochure button but saw no file or request within the wait` | The brochure was slow to respond, or it opens in a way the script can't see. Try `retryMissing()` |
+| `brochure button opened a form (email field) instead of a file` | The site wants contact details before giving the PDF |
+| `listing page returned HTTP …` / `error: …` | The listing page itself failed to load |
+| `… (same PDF as #N)` | This listing has a PDF, but it's the same file as listing #N |
+
+The results table has one row per listing and PDF, so listings that share a
+brochure both appear. `downloadAllPdfs()` downloads each file only once.
+
 `downloadAllPdfs()` skips any link that turns out to be a web page rather than a
 file.
 | Generic | Collects PDF links on the current page only, without following listing links |
