@@ -57,16 +57,26 @@
   // Self-contained (no outside references) so its source can be copied and
   // pasted into a console on its own.
   //
-  // For each listing page it tries, in order, until it finds documents:
-  //   1. <a href> links in the HTML the server returns
+  // For each listing page it collects:
+  //   1. <a href> links in the HTML the server returns, and
   //   2. PDF URLs anywhere in that HTML's text (embedded JSON, data attributes,
-  //      escaped URLs inside <script> tags)
+  //      escaped URLs inside <script> tags);
+  //   and only if both find nothing, moves on to:
   //   3. if `renderWaitMs` is set: load the listing in a hidden same-origin
   //      iframe so the site's JavaScript runs, then scan the rendered page.
   //      If it has a brochure *button* rather than a link (CBRE's is a <div>),
   //      click it and capture the address it opens, navigates to or fetches.
   async function pdfExtractor(
-    { tag, listingLinkPattern, pdfLinkPattern, delayMs = 800, renderWaitMs = 0, clickWaitMs = 5000 },
+    {
+      tag,
+      listingLinkPattern,
+      pdfLinkPattern,
+      delayMs = 800,
+      renderWaitMs = 0,
+      clickWaitMs = 5000,
+      loadMoreButton = null, // regex for a "Load more" button's text; clicked until every listing is shown
+      maxLoadMoreClicks = 100,
+    },
     report = () => {}
   ) {
     {
@@ -304,14 +314,60 @@
           document.body.appendChild(frame);
         });
 
-      log("Scanning current page for listing links...");
-      const listingUrls = new Set();
-      if (listingLinkPattern) {
+      const collectListingUrls = () => {
+        const found = new Set();
+        if (!listingLinkPattern) return found;
         document.querySelectorAll("a[href]").forEach((a) => {
           const full = absUrl(a.getAttribute("href"));
-          if (full && listingLinkPattern.test(full)) listingUrls.add(full.split("#")[0]);
+          if (full && listingLinkPattern.test(full)) found.add(full.split("#")[0]);
         });
+        return found;
+      };
+
+      // Keep clicking the site's "Load more" button until it disappears, stops
+      // adding listings, or maxLoadMoreClicks is reached.
+      if (loadMoreButton && listingLinkPattern) {
+        const findButton = () =>
+          [...document.querySelectorAll("button, a, [role=button]")].find((el) => {
+            if (el.closest("#brokerage-script-loader") || el.disabled) return false;
+            const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+            return text.length < 80 && loadMoreButton.test(text) && el.getClientRects().length > 0;
+          });
+        let clicks = 0;
+        let count = collectListingUrls().size;
+        while (clicks < maxLoadMoreClicks) {
+          const btn = findButton();
+          if (!btn) break;
+          const label = btn.textContent.replace(/\s+/g, " ").trim();
+          report(`Loading more listings (${count} so far)…`);
+          log(`Clicking "${label}" (${count} listing(s) loaded so far)…`);
+          btn.scrollIntoView({ block: "center" });
+          btn.click();
+          clicks++;
+          // wait up to 15s for new listing links to appear
+          let grew = false;
+          for (let t = 0; t < 60; t++) {
+            await sleep(250);
+            const now = collectListingUrls().size;
+            if (now > count) {
+              await sleep(400); // let the rest of the batch render
+              count = collectListingUrls().size;
+              grew = true;
+              break;
+            }
+          }
+          if (!grew) {
+            warn(`"${label}" didn't add any listings after 15s; stopping.`);
+            break;
+          }
+        }
+        if (clicks >= maxLoadMoreClicks && findButton())
+          warn(`Stopped after ${maxLoadMoreClicks} "load more" clicks; some listings may still be unloaded.`);
+        log(`All listings loaded (${count}) after ${clicks} "load more" click(s).`);
       }
+
+      log("Scanning current page for listing links...");
+      const listingUrls = collectListingUrls();
       listingUrls.delete(location.href.split("#")[0]);
       const urls = [...listingUrls];
       log(`Found ${urls.length} listing link(s) on this page.`);
@@ -353,12 +409,12 @@
           const html = await resp.text();
           const doc = new DOMParser().parseFromString(html, "text/html");
           title = titleOf(doc);
-          links = docLinksIn(doc, url, true);
-          via = "page links";
-          if (!links.length) {
-            links = pdfUrlsInText(html, url);
-            via = "page source";
-          }
+          // Collect both, so a listing that links an unrelated PDF (e.g. a
+          // municipal "Map" PDF on cwedm.com) still gets its own brochure.
+          const fromLinks = docLinksIn(doc, url, true);
+          const fromSource = pdfUrlsInText(html, url).filter((u) => !fromLinks.includes(u));
+          links = [...fromLinks, ...fromSource];
+          via = fromLinks.length && fromSource.length ? "page links + source" : fromLinks.length ? "page links" : "page source";
         }
         if (!links.length && resp.ok && renderWaitMs && !framingBlocked) {
           log(`  nothing in the server HTML, rendering in a hidden frame (up to ${waitMs / 1000}s)…`);
@@ -557,6 +613,8 @@
         // /listings?division=Office don't match. Each listing page includes its
         // brochure's address (a Supabase storage URL ending in .pdf) in the HTML.
         listingLinkPattern: /\/listings\/[^/?#]+/i,
+        // The listings page shows 12 at a time behind "LOAD MORE (321 REMAINING)".
+        loadMoreButton: /^load more\b/i,
         pdfLinkPattern: PDF,
       }),
     },
@@ -730,6 +788,9 @@
   pdfLinkPattern: ${c.pdfLinkPattern.toString()},
   delayMs: ${c.delayMs ?? 800},
   renderWaitMs: ${c.renderWaitMs ?? 0},
+  clickWaitMs: ${c.clickWaitMs ?? 5000},
+  loadMoreButton: ${c.loadMoreButton ? c.loadMoreButton.toString() : "null"},
+  maxLoadMoreClicks: ${c.maxLoadMoreClicks ?? 100},
 });`;
   }
 

@@ -32,16 +32,16 @@ console context, the same as pasting it into DevTools.
 
 | Brokerage | Status |
 |---|---|
-| Cushman & Wakefield | Runs on [cwedm.com](https://cwedm.com/) (Cushman & Wakefield Edmonton). Listings are `/listings/<address>`, and each listing page includes its brochure PDF address. Checked on the live site: 24 of 24 listings returned a PDF |
+| Cushman & Wakefield | Runs on [cwedm.com](https://cwedm.com/) (Cushman & Wakefield Edmonton). Listings are `/listings/<address>`, and each listing page includes its brochure PDF address. Before scanning, the script clicks **LOAD MORE** until every listing is shown. Checked on the live listings page: 345 of 345 listings returned a PDF, in about 9 minutes |
 | CBRE | Listing pattern confirmed (`/properties/<type>/details/...`). Each listing is loaded in a hidden frame for up to 12 seconds (`renderWaitMs`), and its `Download Brochure` button is clicked. A live run found PDFs for 18 of 24 listings |
 | Colliers, JLL, Avison Young | **Unverified** best-guess URL patterns. Check them in DevTools and adjust `listingLinkPattern` if they find 0 listings |
 | Generic | Collects PDF links on the current page only, without following listing links |
 
 ## How each listing is searched
 
-For every listing page, the extractor tries these in order and stops at the
-first that finds something. The `foundVia` column in the results says which one
-worked:
+For every listing page, the extractor collects steps 1 and 2 together, and only
+moves on to steps 3 and 4 if both find nothing. The `foundVia` column in the
+results says which step found each document:
 
 1. **page links**: `<a>` links in the HTML the server sends that end in
    `.pdf`, or whose text says "brochure", "flyer" and so on
@@ -86,6 +86,15 @@ brochure both appear.
 out to be a web page rather than a file. If a file is stored on another site that won't
 let the script download it, the PDF opens in a new tab instead, where you can
 save it.
+
+## "Load more" buttons
+
+If a results page shows only some listings behind a "Load more" button, give
+the brokerage's entry a `loadMoreButton` regex for the button's text (cwedm.com
+uses `/^load more\b/i`). The script clicks it until the button disappears, a
+click adds no listings within 15 seconds, or `maxLoadMoreClicks` (default 100)
+is reached. Then it scans the listings. The panel shows how many have loaded so
+far.
 
 ## Add a brokerage
 
