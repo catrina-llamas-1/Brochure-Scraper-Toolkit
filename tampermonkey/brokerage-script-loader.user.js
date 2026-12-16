@@ -3,7 +3,8 @@
 // @namespace    brochure-scraper-toolkit
 // @version      1.0.0
 // @description  Floating picker that runs a brokerage-specific brochure/PDF extractor in the page, as if you'd pasted it into the DevTools console.
-// @match        *://*.cushmanwakefield.com/*
+// @match        *://cwedm.com/*
+// @match        *://*.cwedm.com/*
 // @match        *://*.cbre.com/*
 // @match        *://*.cbre.ca/*
 // @match        *://*.colliers.com/*
@@ -495,7 +496,10 @@
         for (let i = 0; i < files.length; i++) {
           const { pdfUrl, listingTitle } = files[i];
           try {
-            const resp = await fetch(pdfUrl, { credentials: "include" });
+            // Send cookies only to this site. Public file hosts (e.g. the Supabase
+            // storage cwedm.com uses) reject cross-site requests that carry them.
+            const sameSite = new URL(pdfUrl).origin === location.origin;
+            const resp = await fetch(pdfUrl, { credentials: sameSite ? "include" : "omit" });
             if (!resp.ok) {
               warn(`(${i + 1}/${files.length}) HTTP ${resp.status} for ${pdfUrl}, skipping`);
             } else {
@@ -513,7 +517,16 @@
               log(`(${i + 1}/${files.length}) saved ${filename}`);
             }
           } catch (err) {
-            warn(`(${i + 1}/${files.length}) failed to download ${pdfUrl}:`, err);
+            // Usually the file host doesn't allow scripts on this site to read it.
+            // Fall back to letting the browser open it in a new tab.
+            warn(`(${i + 1}/${files.length}) couldn't fetch ${pdfUrl} (${err.message || err}); opening it in a new tab instead`);
+            const a = document.createElement("a");
+            a.href = pdfUrl;
+            a.target = "_blank";
+            a.rel = "noopener";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
           }
           if (i < files.length - 1) await sleep(delayMs);
         }
@@ -535,11 +548,15 @@
     {
       id: "cushman-wakefield",
       label: "Cushman & Wakefield",
-      hosts: [/cushmanwakefield\.com$/i],
-      verified: true, // matches cw-scraper-extension/docs/SELECTORS.md
+      hosts: [/(^|\.)cwedm\.com$/i],
+      verified: true,
       run: makePdfExtractor({
         tag: "cw-pdf-extractor",
-        listingLinkPattern: /\/properties\/for-lease\//i,
+        // Checked on cwedm.com: listings are /listings/<address-slug>
+        // (e.g. /listings/10144-150-street-edmonton). Filter links like
+        // /listings?division=Office don't match. Each listing page includes its
+        // brochure's address (a Supabase storage URL ending in .pdf) in the HTML.
+        listingLinkPattern: /\/listings\/[^/?#]+/i,
         pdfLinkPattern: PDF,
       }),
     },
